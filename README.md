@@ -50,11 +50,27 @@ uv add toolcurb
 
 ### Guard Python Tool Functions
 
+Copy-paste and run immediately after `pip install toolcurb` (no external policy file required):
+
 ```python
 import asyncio
-from toolcurb import InMemoryAuditSink, PolicyGuard, ToolContext
+from toolcurb import InMemoryAuditSink, PolicyDeniedError, PolicyGuard, ToolContext
 
-guard = PolicyGuard.from_yaml("examples/policy.yaml", audit_sink=InMemoryAuditSink())
+POLICY_YAML = """
+version: "0.1"
+defaults:
+  effect: deny
+rules:
+  - id: allow-small-refunds
+    effect: allow
+    tools: ["billing.refund"]
+    roles: ["support_agent"]
+    when:
+      args.amount_usd: { gt: 0, lte: 50 }
+      args.currency: { in: ["USD", "EUR", "INR"] }
+"""
+
+guard = PolicyGuard.from_yaml_str(POLICY_YAML, audit_sink=InMemoryAuditSink())
 
 @guard.protect("billing.refund", cost_usd=0.01)
 async def issue_refund(amount_usd: float, currency: str) -> dict[str, object]:
@@ -62,8 +78,12 @@ async def issue_refund(amount_usd: float, currency: str) -> dict[str, object]:
 
 async def main() -> None:
     ctx = ToolContext(session_id="run-123", actor_role="support_agent", tenant_id="acme")
-    result = await issue_refund(amount_usd=25.0, currency="USD", ctx=ctx)
-    print(result)
+    print(await issue_refund(amount_usd=25.0, currency="USD", ctx=ctx))
+
+    try:
+        await issue_refund(amount_usd=500.0, currency="USD", ctx=ctx)
+    except PolicyDeniedError as exc:
+        print(f"Blocked: {exc}")
 
 asyncio.run(main())
 ```
@@ -76,7 +96,21 @@ Drop `MCPToolGuard` around any duck-typed MCP `ClientSession` or server tool han
 from toolcurb import PolicyGuard, ToolContext
 from toolcurb.adapters.mcp import MCPToolGuard
 
-guard = PolicyGuard.from_yaml("examples/policy.yaml")
+MCP_POLICY_YAML = """
+version: "0.1"
+defaults:
+  effect: deny
+  on_deny: return_error
+rules:
+  - id: allow-mcp-refund
+    effect: allow
+    tools: ["mcp.billing_refund"]
+    roles: ["support_agent"]
+    when:
+      args.amount_usd: { gt: 0, lte: 50 }
+"""
+
+guard = PolicyGuard.from_yaml_str(MCP_POLICY_YAML)
 mcp_guard = MCPToolGuard(guard, tool_prefix="mcp.", mcp_error_format=True)
 
 # Client-side: intercept ClientSession.call_tool before reaching the MCP server
@@ -85,7 +119,7 @@ guarded_session = mcp_guard.wrap_session(mcp_client_session, ctx)
 result = await guarded_session.call_tool("billing_refund", {"amount_usd": 25})
 ```
 
-See [`examples/policy.yaml`](examples/policy.yaml) and [`examples/prompt_injection_demo.py`](examples/prompt_injection_demo.py) for complete examples.
+For file-based policies (`PolicyGuard.from_yaml("policy.yaml")`), see [`examples/policy.yaml`](https://github.com/Thamaraikannan-v/toolcurb/blob/main/examples/policy.yaml) and [`examples/prompt_injection_demo.py`](https://github.com/Thamaraikannan-v/toolcurb/blob/main/examples/prompt_injection_demo.py).
 
 ## Core Features & Tested Bypasses
 
@@ -100,7 +134,7 @@ See [`examples/policy.yaml`](examples/policy.yaml) and [`examples/prompt_injecti
 
 ## Latency Benchmark
 
-Measured over **10,000 iterations** (500 warmup) using [`benchmarks/bench_eval.py`](benchmarks/bench_eval.py) on Python 3.12.10 (Windows 11, AMD64):
+Measured over **10,000 iterations** (500 warmup) using [`benchmarks/bench_eval.py`](https://github.com/Thamaraikannan-v/toolcurb/blob/main/benchmarks/bench_eval.py) on Python 3.12.10 (Windows 11, AMD64):
 
 | Benchmark | p50 (µs) | p95 (µs) | p99 (µs) | mean (µs) | ops / sec |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -125,10 +159,10 @@ uv run mypy src
 
 ## Security, Threat Model & Changelog
 
-- [`SECURITY.md`](SECURITY.md) — Vulnerability reporting and security design principles.
-- [`THREAT_MODEL.md`](THREAT_MODEL.md) — Trust boundaries, mitigated threats, and host responsibilities.
-- [`CHANGELOG.md`](CHANGELOG.md) — Release history.
+- [`SECURITY.md`](https://github.com/Thamaraikannan-v/toolcurb/blob/main/SECURITY.md) — Vulnerability reporting and security design principles.
+- [`THREAT_MODEL.md`](https://github.com/Thamaraikannan-v/toolcurb/blob/main/THREAT_MODEL.md) — Trust boundaries, mitigated threats, and host responsibilities.
+- [`CHANGELOG.md`](https://github.com/Thamaraikannan-v/toolcurb/blob/main/CHANGELOG.md) — Release history.
 
 ## License
 
-Apache-2.0. See [`LICENSE`](LICENSE).
+Apache-2.0. See [`LICENSE`](https://github.com/Thamaraikannan-v/toolcurb/blob/main/LICENSE).
