@@ -1,0 +1,43 @@
+version: "0.1"
+
+defaults:
+  effect: deny
+  on_deny: raise
+  redact_args: ["api_key", "password", "token", "secret", "authorization"]
+
+circuit_breakers:
+  max_calls_per_run: 25
+  max_cost_usd_per_run: 2.00
+  loop_detection:
+    window_size: 8
+    max_identical_calls: 3
+  tool_failure_breaker:
+    consecutive_errors: 4
+    cooldown_seconds: 60
+
+rules:
+  - id: block-destructive-sql
+    effect: deny
+    tools: ["db.*"]
+    when:
+      args.query:
+        matches: "(?i)\\b(DROP|TRUNCATE|ALTER|GRANT)\\b"
+    reason: Destructive SQL statements are prohibited.
+
+  - id: allow-small-refunds
+    effect: allow
+    tools: ["billing.refund"]
+    roles: ["support_agent"]
+    when:
+      args.amount_usd: { gt: 0, lte: 50 }
+      args.currency: { in: ["USD", "EUR", "INR"] }
+
+  - id: approve-large-refunds
+    effect: require_approval
+    tools: ["billing.refund"]
+    roles: ["support_agent"]
+    when:
+      args.amount_usd: { gt: 50, lte: 500 }
+    approval:
+      timeout_seconds: 60
+      channel: "finance-approvals"
