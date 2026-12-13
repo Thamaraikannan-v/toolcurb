@@ -152,52 +152,40 @@ class PolicyGuard:
         decision, matched_rule = self.engine.evaluate(call)
 
         if decision.effect == Effect.DENY:
+            await self.breakers.record_policy_outcome(ctx.session_id, allowed=False)
             await self._emit_audit(call, decision, args_hash, start_ns, executed=False)
             return self._handle_block(decision, PolicyDeniedError)
 
         if decision.effect == Effect.REQUIRE_APPROVAL:
+            denied_reason: str | None = None
             if self._approval_handler is None:
-                denied = Decision(
-                    effect=Effect.DENY,
-                    rule_id=decision.rule_id,
-                    reason="Approval required but no approval_handler is configured.",
+                denied_reason = "Approval required but no approval_handler is configured."
+            else:
+                timeout_s = (
+                    matched_rule.approval.timeout_seconds
+                    if matched_rule and matched_rule.approval
+                    else 300.0
                 )
-                await self._emit_audit(call, denied, args_hash, start_ns, executed=False)
-                return self._handle_block(denied, ApprovalRejectedError)
+                try:
+                    approved = await asyncio.wait_for(
+                        self._approval_handler.request_approval(call, decision),
+                        timeout=timeout_s,
+                    )
+                except TimeoutError:
+                    denied_reason = f"Approval timed out after {timeout_s}s."
+                except Exception as exc:
+                    denied_reason = f"Approval handler error: {type(exc).__name__}."
+                else:
+                    if approved is not True:
+                        denied_reason = "Human reviewer rejected tool execution."
 
-            timeout_s = (
-                matched_rule.approval.timeout_seconds
-                if matched_rule and matched_rule.approval
-                else 300.0
-            )
-            try:
-                approved = await asyncio.wait_for(
-                    self._approval_handler.request_approval(call, decision),
-                    timeout=timeout_s,
-                )
-            except TimeoutError:
+            if denied_reason is not None:
                 denied = Decision(
                     effect=Effect.DENY,
                     rule_id=decision.rule_id,
-                    reason=f"Approval timed out after {timeout_s}s.",
+                    reason=denied_reason,
                 )
-                await self._emit_audit(call, denied, args_hash, start_ns, executed=False)
-                return self._handle_block(denied, ApprovalRejectedError)
-            except Exception as exc:
-                denied = Decision(
-                    effect=Effect.DENY,
-                    rule_id=decision.rule_id,
-                    reason=f"Approval handler error: {type(exc).__name__}.",
-                )
-                await self._emit_audit(call, denied, args_hash, start_ns, executed=False)
-                return self._handle_block(denied, ApprovalRejectedError)
-
-            if approved is not True:
-                denied = Decision(
-                    effect=Effect.DENY,
-                    rule_id=decision.rule_id,
-                    reason="Human reviewer rejected tool execution.",
-                )
+                await self.breakers.record_policy_outcome(ctx.session_id, allowed=False)
                 await self._emit_audit(call, denied, args_hash, start_ns, executed=False)
                 return self._handle_block(denied, ApprovalRejectedError)
 
@@ -206,6 +194,8 @@ class PolicyGuard:
                 rule_id=decision.rule_id,
                 reason=f"Approved by human reviewer ({decision.rule_id}).",
             )
+
+        await self.breakers.record_policy_outcome(ctx.session_id, allowed=True)
 
         try:
             result = handler(args)

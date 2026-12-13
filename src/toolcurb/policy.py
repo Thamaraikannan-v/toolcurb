@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from toolcurb.exceptions import PolicyConfigError
 from toolcurb.models import Decision, Effect, OnDenyMode, PredicateFn, ToolCall
@@ -33,10 +33,39 @@ class CircuitBreakersConfig(BaseModel):
 
     max_calls_per_run: int = Field(default=25, ge=1)
     max_cost_usd_per_run: float = Field(default=2.0, gt=0)
+    max_calls_per_tool: dict[str, int] = Field(default_factory=dict)
+    max_consecutive_denials: int | None = Field(default=None, ge=1)
     loop_detection: LoopDetectionConfig = Field(default_factory=LoopDetectionConfig)
     tool_failure_breaker: ToolFailureBreakerConfig = Field(
         default_factory=ToolFailureBreakerConfig
     )
+
+    @field_validator("max_consecutive_denials", mode="before")
+    @classmethod
+    def _validate_max_consecutive_denials_raw(cls, value: Any) -> Any:
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            raise ValueError("max_consecutive_denials must be an integer >= 1.")
+        return value
+
+    @field_validator("max_calls_per_tool", mode="before")
+    @classmethod
+    def _validate_max_calls_per_tool_raw(cls, value: Any) -> Any:
+        if value is None:
+            return {}
+        if not isinstance(value, Mapping):
+            raise ValueError(
+                "max_calls_per_tool must be a mapping of tool pattern to integer >= 1."
+            )
+        validated: dict[str, int] = {}
+        for pattern, limit in value.items():
+            if not isinstance(pattern, str) or not pattern.strip():
+                raise ValueError("max_calls_per_tool keys must be non-empty tool patterns.")
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+                raise ValueError(
+                    f"max_calls_per_tool limit for '{pattern}' must be an integer >= 1."
+                )
+            validated[pattern] = limit
+        return validated
 
 
 class DefaultsConfig(BaseModel):

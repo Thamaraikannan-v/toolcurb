@@ -5,6 +5,18 @@ All notable changes to `toolcurb` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-13
+
+### Added
+
+- Per-tool call cap circuit breaker (`circuit_breakers.max_calls_per_tool`) supporting exact tool names and `fnmatch` glob patterns with fail-closed strictest-match resolution (`breaker_tripped="max_tool_calls"`).
+- Consecutive-denial circuit breaker (`circuit_breakers.max_consecutive_denials`) that latches a session halted after consecutive policy denials or failed approvals to stop post-denial probing (`breaker_tripped="consecutive_denials"`), resetting the streak on allowed or human-approved calls before the threshold is reached.
+- Extended `StateStore` and `InMemoryStore` with `incr_tool_calls`, `get_consecutive_denials`, and `record_policy_outcome`.
+
+### Documentation
+
+- Documented the unscripted `live-policy-deny` post-denial probing failure mode and hardening patterns in `README.md` and `THREAT_MODEL.md`.
+
 ## [0.1.1] - 2026-12-12
 
 ### Changed

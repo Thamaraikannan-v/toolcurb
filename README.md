@@ -4,6 +4,40 @@
 
 `toolcurb` sits directly at the tool invocation boundary, enforcing strict YAML policies, fail-closed predicates, human-in-the-loop approvals, runaway circuit breakers, and redacted JSONL audit trails — completely offline with only Pydantic v2 and PyYAML as runtime dependencies.
 
+## Why Runtime Guardrails? A Real Unscripted Trace
+
+Prompt injection isn't the only failure mode. In a live LLM run with **no attack prompt**, blocking a `$750` refund (default-deny) and an unapproved `status.fedex.com` fetch (`host_in`) caused the model to improvise around the block:
+
+1. **Database reconnaissance** — it queried `information_schema.tables` and `sqlite_master` to discover internal tables.
+2. **Cross-customer enumeration** — it began scanning adjacent ticket IDs (`1`, `2002`, `2000`, `2001`), pulling another customer's ticket into context.
+3. **Runaway containment** — `max_calls_per_run` was the only control that cut off the scanning spree.
+
+`toolcurb` stops post-denial probing and enumeration directly at the tool boundary using **consecutive-denial halts**, **per-tool call caps**, recon `deny` rules, and scoped Python predicates:
+
+```yaml
+version: "0.1"
+defaults:
+  effect: deny
+circuit_breakers:
+  max_calls_per_run: 12
+  max_consecutive_denials: 2       # Halt the session immediately after 2 denials in a row
+  max_calls_per_tool:
+    get_ticket: 2                  # Cap enumeration even when ticket IDs vary per call
+    "db.*": 4
+rules:
+  - id: block-db-recon
+    effect: deny
+    tools: ["db.*"]
+    when:
+      args.query:
+        matches: "(?i)\\b(information_schema|sqlite_master|pg_catalog)\\b"
+    reason: Database metadata reconnaissance is prohibited.
+  - id: allow-scoped-ticket
+    effect: allow
+    tools: ["get_ticket"]
+    predicates: ["authorized_ticket_only"]  # Verify args.ticket_id against ctx.metadata
+```
+
 ## Catch a Prompt Injection in 10 Seconds
 
 Run the zero-dependency local demo (`uv run python examples/prompt_injection_demo.py`):
@@ -128,7 +162,7 @@ For file-based policies (`PolicyGuard.from_yaml("policy.yaml")`), see [`examples
   - **URL spoofing blocked**: rejects `https://allowed.com@evil.com`, embedded credentials, backslash confusion (`\@`), trailing dots, CRLF/control chars, and non-HTTP(S) schemes (`file://`, `gopher://`).
   - **Path escapes blocked**: rejects relative paths, `../` traversal, sibling prefix collisions (`workspace-evil`), NUL bytes, and symlink escapes via `Path.resolve()` + `is_relative_to()`.
   - **Type confusion blocked**: rejects `bool`/`int` coercion (`True == 1` is `False`), numeric strings, `NaN`, and `±inf`.
-- **Circuit Breakers**: Per-session call caps, USD cost caps, canonical-JSON loop detection (catches identical tool calls even when JSON keys are reordered), and per-tool failure cooldowns with half-open recovery.
+- **Circuit Breakers**: Per-session call caps (`max_calls_per_run`), per-tool call caps (`max_calls_per_tool`, supporting exact names and fail-closed `fnmatch` globs), consecutive-denial session halts (`max_consecutive_denials`, latching on repeated policy denials or approval rejections to stop post-denial probing), USD cost caps, canonical-JSON loop detection (catches identical tool calls even when JSON keys are reordered), and per-tool failure cooldowns with half-open recovery.
 - **Fail-Closed Human Approvals**: Async `ApprovalHandler` with per-rule timeouts that denies execution on rejection, timeout, errors, or unconfigured handlers.
 - **Redacted JSONL Audit Trail**: Recursively masks sensitive argument keys (`api_key`, `password`, `token`, `secret`, `authorization`, or custom keys) before emitting audit events.
 

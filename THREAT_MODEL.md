@@ -17,6 +17,8 @@
 | **Path traversal & symlink escape** | `path_under` rejects relative paths and NUL bytes, resolves symlinks via `Path.resolve()`, and checks containment with `Path.is_relative_to()`. |
 | **Type confusion in rule predicates** | Numeric operators reject `bool`, strings, `NaN`, and `±inf`; equality operators reject `bool`/`int` coercion (`True == 1` evaluates to `False`). |
 | **Runaway agent loops & budget exhaustion** | Per-session `max_calls_per_run`, `max_cost_usd_per_run`, and canonical-JSON loop detection independent of key ordering. |
+| **Post-denial probing & improvisation** | Per-session `max_consecutive_denials` latches the session halted once consecutive policy denials or approval failures reach the configured threshold, stopping follow-up reconnaissance on otherwise allowed tools. |
+| **Cross-record / resource enumeration** | Per-session `max_calls_per_tool` (exact names and fail-closed glob caps) bounds invocation counts for sensitive lookup tools even when arguments vary per call; combine with registered Python predicates bound to trusted `ToolContext` metadata for record-level isolation. |
 | **Cascading upstream failures** | Per-tool consecutive failure breaker with cooldown window and half-open recovery probe. |
 | **Unreviewed high-impact actions** | `require_approval` rules fail closed if no handler is configured, if approval is denied, if the handler raises, or if the approval times out. |
 | **Credential leakage in logs** | Recursive substring-based redaction of sensitive keys (`api_key`, `password`, `token`, `secret`, `authorization`, or custom keys) prior to audit emission. |

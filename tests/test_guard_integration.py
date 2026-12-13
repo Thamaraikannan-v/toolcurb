@@ -147,3 +147,40 @@ async def test_return_error_mode_and_protect_decorator() -> None:
 def test_unregistered_predicate_fails_fast() -> None:
     with pytest.raises(PolicyConfigError):
         PolicyGuard.from_yaml_str(POLICY_YAML)
+
+
+async def test_return_error_mode_surfaces_per_tool_and_consecutive_denial_breakers() -> None:
+    yaml_cfg = """
+version: "0.1"
+defaults:
+  effect: deny
+  on_deny: return_error
+circuit_breakers:
+  max_calls_per_run: 20
+  max_calls_per_tool:
+    get_ticket: 1
+  max_consecutive_denials: 2
+rules:
+  - id: allow-ticket
+    effect: allow
+    tools: ["get_ticket"]
+"""
+    guard = PolicyGuard.from_yaml_str(yaml_cfg)
+
+    ctx_tool = ToolContext(session_id="ret-tool", actor_role="support_agent")
+    assert await guard.execute("get_ticket", {"id": "2003"}, ctx_tool, lambda a: "ok") == "ok"
+    capped = await guard.execute("get_ticket", {"id": "2002"}, ctx_tool, lambda a: "leak")
+    assert capped["blocked"] is True
+    assert capped["breaker_tripped"] == "max_tool_calls"
+
+    ctx_deny = ToolContext(session_id="ret-deny", actor_role="support_agent")
+    d1 = await guard.execute("billing.refund", {"amount_usd": 750}, ctx_deny, lambda a: "x")
+    d2 = await guard.execute(
+        "http.fetch", {"url": "https://status.fedex.com"}, ctx_deny, lambda a: "x"
+    )
+    assert d1["blocked"] is True and d1["breaker_tripped"] is None
+    assert d2["blocked"] is True and d2["breaker_tripped"] is None
+
+    halted = await guard.execute("get_ticket", {"id": "2003"}, ctx_deny, lambda a: "ok")
+    assert halted["blocked"] is True
+    assert halted["breaker_tripped"] == "consecutive_denials"
