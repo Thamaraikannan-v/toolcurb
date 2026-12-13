@@ -6,6 +6,7 @@ import inspect
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -41,6 +42,35 @@ from toolcurb.policy import PolicyConfig, PolicyEngine, RuleConfig
 
 class _BlockedResult(dict[str, Any]):
     """Internal dict subclass tagging block payloads produced by PolicyGuard."""
+
+
+@dataclass(slots=True)
+class ExecutionTicket:
+    """State token linking ``pre_execute`` and ``post_execute`` for a single tool invocation."""
+
+    call: ToolCall
+    decision: Decision
+    args_hash: str
+    start_ns: int
+    session_taints: list[str] = field(default_factory=list)
+    taints_added: list[str] = field(default_factory=list)
+    cost_usd: float = 0.0
+    output_redacted: bool = False
+    redacted_detectors: list[str] = field(default_factory=list)
+    output_blocked: bool = False
+    completed: bool = False
+
+    @property
+    def tool(self) -> str:
+        return self.call.tool
+
+    @property
+    def args(self) -> dict[str, Any]:
+        return self.call.args
+
+    @property
+    def ctx(self) -> ToolContext:
+        return self.call.ctx
 
 
 class PolicyGuard:
@@ -230,130 +260,14 @@ class PolicyGuard:
             return "Human reviewer rejected tool execution."
         return None
 
-    async def _invoke_handler(
-        self,
-        call: ToolCall,
-        decision: Decision,
-        args_hash: str,
-        start_ns: int,
-        handler: Callable[[dict[str, Any]], Any],
-        *,
-        session_taints: list[str] | None = None,
-        taints_added: list[str] | None = None,
-        output_object_redactor: ObjectRedactor | None = None,
-    ) -> Any:
-        try:
-            result = handler(call.args)
-            if inspect.isawaitable(result):
-                result = await result
-        except Exception as exc:
-            await self.breakers.record_outcome(call.tool, ok=False)
-            await self._emit_audit(
-                call,
-                decision,
-                args_hash,
-                start_ns,
-                executed=True,
-                error=type(exc).__name__,
-                session_taints=session_taints,
-                taints_added=taints_added,
-            )
-            raise
-
-        await self.breakers.record_outcome(call.tool, ok=True)
-
-        output_redacted = False
-        redacted_detectors: list[str] = []
-        final_taints_added = list(taints_added) if taints_added is not None else []
-
-        if self._uses_output_redaction:
-            effective = self.engine.resolve_output_redaction(call.tool)
-            if effective is not None and effective.enabled:
-                redacted_val, redaction_info = redact_output_value(
-                    result,
-                    redact_keys=effective.redact_keys,
-                    detectors=effective.detectors,
-                    replacement=effective.replacement,
-                    max_depth=effective.max_depth,
-                    max_scan_chars=effective.max_scan_chars,
-                    on_overflow=effective.on_overflow,
-                    object_redactor=output_object_redactor,
-                )
-                redacted_detectors = list(redaction_info.matched_detectors)
-                if redaction_info.overflowed and effective.on_overflow == "deny":
-                    overflow_decision = Decision(
-                        effect=Effect.DENY,
-                        rule_id=None,
-                        reason=(
-                            f"Tool '{call.tool}' output exceeded output_redaction scan limits "
-                            "and was blocked fail-closed."
-                        ),
-                    )
-                    if self._session_store is not None:
-                        async with self._get_session_lock(call.ctx.session_id):
-                            await self.breakers.record_policy_outcome(
-                                call.ctx.session_id, allowed=False
-                            )
-                    else:
-                        await self.breakers.record_policy_outcome(
-                            call.ctx.session_id, allowed=False
-                        )
-                    await self._emit_audit(
-                        call,
-                        overflow_decision,
-                        args_hash,
-                        start_ns,
-                        executed=True,
-                        session_taints=session_taints,
-                        taints_added=final_taints_added,
-                        output_redacted=True,
-                        redacted_detectors=redacted_detectors,
-                    )
-                    return self._handle_block(overflow_decision, PolicyDeniedError)
-
-                result = redacted_val
-                output_redacted = redaction_info.redacted
-
-                if (
-                    output_redacted
-                    and effective.taints_to_add
-                    and self._session_store is not None
-                ):
-                    session_lock = self._get_session_lock(call.ctx.session_id)
-                    async with session_lock:
-                        pre_snap = await self._session_store.get_session_snapshot(
-                            call.ctx.session_id
-                        )
-                        await self._session_store.add_session_taints(
-                            call.ctx.session_id, effective.taints_to_add
-                        )
-                    newly_added = effective.taints_to_add - pre_snap.taints
-                    if newly_added:
-                        final_taints_added = sorted(set(final_taints_added) | newly_added)
-
-        await self._emit_audit(
-            call,
-            decision,
-            args_hash,
-            start_ns,
-            executed=True,
-            session_taints=session_taints,
-            taints_added=final_taints_added,
-            output_redacted=output_redacted,
-            redacted_detectors=redacted_detectors,
-        )
-        return result
-
-    async def _execute_with_session(
+    async def _pre_execute_with_session(
         self,
         call: ToolCall,
         args_hash: str,
         start_ns: int,
-        handler: Callable[[dict[str, Any]], Any],
         cost_usd: float,
         session_store: SessionStateStore,
-        output_object_redactor: ObjectRedactor | None = None,
-    ) -> Any:
+    ) -> tuple[ExecutionTicket | None, dict[str, Any] | None]:
         session_id = call.ctx.session_id
         session_lock = self._get_session_lock(session_id)
         session_taints: list[str] = []
@@ -397,7 +311,7 @@ class PolicyGuard:
                 session_taints=session_taints,
                 taints_added=[],
             )
-            return self._handle_block(blocked[0], blocked[1])
+            return None, self._handle_block(blocked[0], blocked[1])
 
         assert decision is not None
         if decision.effect == Effect.REQUIRE_APPROVAL:
@@ -421,7 +335,7 @@ class PolicyGuard:
                     session_taints=session_taints,
                     taints_added=[],
                 )
-                return self._handle_block(denied, ApprovalRejectedError)
+                return None, self._handle_block(denied, ApprovalRejectedError)
 
             post_block: tuple[Decision, type[ToolCurbError]] | None = None
             async with session_lock:
@@ -461,55 +375,55 @@ class PolicyGuard:
                     session_taints=session_taints,
                     taints_added=[],
                 )
-                return self._handle_block(post_block[0], post_block[1])
+                return None, self._handle_block(post_block[0], post_block[1])
 
-        return await self._invoke_handler(
-            call,
-            decision,
-            args_hash,
-            start_ns,
-            handler,
-            session_taints=session_taints,
-            taints_added=taints_added,
-            output_object_redactor=output_object_redactor,
+        return (
+            ExecutionTicket(
+                call=call,
+                decision=decision,
+                args_hash=args_hash,
+                start_ns=start_ns,
+                session_taints=session_taints,
+                taints_added=taints_added,
+                cost_usd=cost_usd,
+            ),
+            None,
         )
 
-    async def execute(
+    async def pre_execute(
         self,
         tool: str,
         args: dict[str, Any],
         ctx: ToolContext,
-        handler: Callable[[dict[str, Any]], Any],
         *,
         cost_usd: float = 0.0,
-        output_object_redactor: ObjectRedactor | None = None,
-    ) -> Any:
+    ) -> tuple[ExecutionTicket | None, dict[str, Any] | None]:
+        """Phase 1: run breakers, policy/taint checks, approval gate, and static taint commit.
+
+        Returns ``(ticket, None)`` when execution is authorized. When blocked, raises
+        ``ToolCurbError`` in ``on_deny="raise"`` mode or returns ``(None, blocked_payload)`` in
+        ``on_deny="return_error"`` mode.
+        """
         start_ns = time.perf_counter_ns()
         call = ToolCall(tool=tool, args=args, ctx=ctx)
         args_hash = canonical_call_hash(tool, args)
 
         if self._session_store is not None:
-            return await self._execute_with_session(
-                call,
-                args_hash,
-                start_ns,
-                handler,
-                cost_usd,
-                self._session_store,
-                output_object_redactor=output_object_redactor,
+            return await self._pre_execute_with_session(
+                call, args_hash, start_ns, cost_usd, self._session_store
             )
 
         breaker_decision = await self.breakers.check_pre_call(call, args_hash, cost_usd=cost_usd)
         if breaker_decision is not None:
             await self._emit_audit(call, breaker_decision, args_hash, start_ns, executed=False)
-            return self._handle_block(breaker_decision, CircuitOpenError)
+            return None, self._handle_block(breaker_decision, CircuitOpenError)
 
         decision, matched_rule = self.engine.evaluate(call)
 
         if decision.effect == Effect.DENY:
             await self.breakers.record_policy_outcome(ctx.session_id, allowed=False)
             await self._emit_audit(call, decision, args_hash, start_ns, executed=False)
-            return self._handle_block(decision, PolicyDeniedError)
+            return None, self._handle_block(decision, PolicyDeniedError)
 
         if decision.effect == Effect.REQUIRE_APPROVAL:
             denied_reason = await self._request_approval(call, decision, matched_rule)
@@ -521,7 +435,7 @@ class PolicyGuard:
                 )
                 await self.breakers.record_policy_outcome(ctx.session_id, allowed=False)
                 await self._emit_audit(call, denied, args_hash, start_ns, executed=False)
-                return self._handle_block(denied, ApprovalRejectedError)
+                return None, self._handle_block(denied, ApprovalRejectedError)
 
             decision = Decision(
                 effect=Effect.ALLOW,
@@ -530,12 +444,162 @@ class PolicyGuard:
             )
 
         await self.breakers.record_policy_outcome(ctx.session_id, allowed=True)
-        return await self._invoke_handler(
+        return (
+            ExecutionTicket(
+                call=call,
+                decision=decision,
+                args_hash=args_hash,
+                start_ns=start_ns,
+                cost_usd=cost_usd,
+            ),
+            None,
+        )
+
+    async def post_execute(
+        self,
+        ticket: ExecutionTicket,
+        *,
+        output: Any = None,
+        error: BaseException | None = None,
+        output_object_redactor: ObjectRedactor | None = None,
+    ) -> Any:
+        """Phase 2: record tool outcome, scrub output, commit dynamic taints, and emit audit."""
+        if ticket.completed:
+            raise RuntimeError("post_execute() has already been called for this ExecutionTicket.")
+        ticket.completed = True
+
+        call = ticket.call
+        if error is not None:
+            await self.breakers.record_outcome(call.tool, ok=False)
+            await self._emit_audit(
+                call,
+                ticket.decision,
+                ticket.args_hash,
+                ticket.start_ns,
+                executed=True,
+                error=type(error).__name__,
+                session_taints=ticket.session_taints,
+                taints_added=ticket.taints_added,
+            )
+            return None
+
+        await self.breakers.record_outcome(call.tool, ok=True)
+
+        result = output
+        output_redacted = False
+        redacted_detectors: list[str] = []
+        final_taints_added = list(ticket.taints_added)
+
+        if self._uses_output_redaction:
+            effective = self.engine.resolve_output_redaction(call.tool)
+            if effective is not None and effective.enabled:
+                redacted_val, redaction_info = redact_output_value(
+                    result,
+                    redact_keys=effective.redact_keys,
+                    detectors=effective.detectors,
+                    replacement=effective.replacement,
+                    max_depth=effective.max_depth,
+                    max_scan_chars=effective.max_scan_chars,
+                    on_overflow=effective.on_overflow,
+                    object_redactor=output_object_redactor,
+                )
+                redacted_detectors = list(redaction_info.matched_detectors)
+                if redaction_info.overflowed and effective.on_overflow == "deny":
+                    overflow_decision = Decision(
+                        effect=Effect.DENY,
+                        rule_id=None,
+                        reason=(
+                            f"Tool '{call.tool}' output exceeded output_redaction scan limits "
+                            "and was blocked fail-closed."
+                        ),
+                    )
+                    ticket.output_redacted = True
+                    ticket.redacted_detectors = redacted_detectors
+                    ticket.output_blocked = True
+                    if self._session_store is not None:
+                        async with self._get_session_lock(call.ctx.session_id):
+                            await self.breakers.record_policy_outcome(
+                                call.ctx.session_id, allowed=False
+                            )
+                    else:
+                        await self.breakers.record_policy_outcome(
+                            call.ctx.session_id, allowed=False
+                        )
+                    await self._emit_audit(
+                        call,
+                        overflow_decision,
+                        ticket.args_hash,
+                        ticket.start_ns,
+                        executed=True,
+                        session_taints=ticket.session_taints,
+                        taints_added=final_taints_added,
+                        output_redacted=True,
+                        redacted_detectors=redacted_detectors,
+                    )
+                    return self._handle_block(overflow_decision, PolicyDeniedError)
+
+                result = redacted_val
+                output_redacted = redaction_info.redacted
+
+                if (
+                    output_redacted
+                    and effective.taints_to_add
+                    and self._session_store is not None
+                ):
+                    session_lock = self._get_session_lock(call.ctx.session_id)
+                    async with session_lock:
+                        pre_snap = await self._session_store.get_session_snapshot(
+                            call.ctx.session_id
+                        )
+                        await self._session_store.add_session_taints(
+                            call.ctx.session_id, effective.taints_to_add
+                        )
+                    newly_added = effective.taints_to_add - pre_snap.taints
+                    if newly_added:
+                        final_taints_added = sorted(set(final_taints_added) | newly_added)
+
+        ticket.output_redacted = output_redacted
+        ticket.redacted_detectors = redacted_detectors
+        ticket.taints_added = final_taints_added
+
+        await self._emit_audit(
             call,
-            decision,
-            args_hash,
-            start_ns,
-            handler,
+            ticket.decision,
+            ticket.args_hash,
+            ticket.start_ns,
+            executed=True,
+            session_taints=ticket.session_taints,
+            taints_added=final_taints_added,
+            output_redacted=output_redacted,
+            redacted_detectors=redacted_detectors,
+        )
+        return result
+
+    async def execute(
+        self,
+        tool: str,
+        args: dict[str, Any],
+        ctx: ToolContext,
+        handler: Callable[[dict[str, Any]], Any],
+        *,
+        cost_usd: float = 0.0,
+        output_object_redactor: ObjectRedactor | None = None,
+    ) -> Any:
+        ticket, blocked = await self.pre_execute(tool, args, ctx, cost_usd=cost_usd)
+        if ticket is None:
+            return blocked
+
+        try:
+            result = handler(args)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as exc:
+            await self.post_execute(ticket, error=exc)
+            raise
+
+        return await self.post_execute(
+            ticket,
+            output=result,
             output_object_redactor=output_object_redactor,
         )
 

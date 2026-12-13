@@ -13,7 +13,7 @@ from toolcurb.exceptions import (
     PolicyDeniedError,
     ToolCurbError,
 )
-from toolcurb.guard import PolicyGuard
+from toolcurb.guard import ExecutionTicket, PolicyGuard
 from toolcurb.models import (
     ApprovalHandler,
     AuditEvent,
@@ -35,7 +35,7 @@ from toolcurb.policy import (
     WhenAnyArgConfig,
 )
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "ApprovalHandler",
@@ -48,6 +48,7 @@ __all__ = [
     "Decision",
     "Detector",
     "Effect",
+    "ExecutionTicket",
     "InMemoryAuditSink",
     "InMemoryStore",
     "JsonlAuditSink",

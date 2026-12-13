@@ -140,7 +140,11 @@ Requires Python 3.11+.
 
 ```bash
 pip install toolcurb
-# or
+# or with optional framework extras (core stays Pydantic + PyYAML only)
+pip install "toolcurb[langgraph]"
+pip install "toolcurb[fastmcp]"
+pip install "toolcurb[openai-agents]"
+# or with uv
 uv add toolcurb
 ```
 
@@ -215,6 +219,54 @@ mcp_guard = MCPToolGuard(guard, tool_prefix="mcp.", mcp_error_format=True)
 ctx = ToolContext(session_id="run-123", actor_role="support_agent", tenant_id="acme")
 guarded_session = mcp_guard.wrap_session(mcp_client_session, ctx)
 result = await guarded_session.call_tool("billing_refund", {"amount_usd": 25})
+```
+
+### Framework Adapters (Attach Once, Zero Core Bloat)
+
+Each framework adapter lives in its own lazy-imported module under `toolcurb.adapters.*` so core `toolcurb` stays strictly Pydantic + PyYAML:
+
+- **LangGraph (`ToolNode` / `AgentMiddleware`)** — [langgraph.py](https://github.com/Thamaraikannan-v/toolcurb/blob/main/src/toolcurb/adapters/langgraph.py):
+
+```python
+from langgraph.prebuilt import ToolNode
+from toolcurb import PolicyGuard
+from toolcurb.adapters.langgraph import ToolCurbLangGraphAdapter
+
+guard = PolicyGuard.from_yaml("policy.yaml")
+adapter = ToolCurbLangGraphAdapter(guard)
+
+tool_node = ToolNode(
+    tools=[get_ticket, db_query, billing_refund, http_fetch],
+    awrap_tool_call=adapter.awrap_tool_call,
+    wrap_tool_call=adapter.wrap_tool_call,
+)
+```
+
+- **FastMCP (`Middleware`)** — [fastmcp.py](https://github.com/Thamaraikannan-v/toolcurb/blob/main/src/toolcurb/adapters/fastmcp.py) (scrubs both `ToolResult.content` and `ToolResult.structured_content` with JSON sync; share one `PolicyGuard` across mounted servers to centralize session state):
+
+```python
+from fastmcp import FastMCP
+from toolcurb import PolicyGuard
+from toolcurb.adapters.fastmcp import ToolCurbFastMCPMiddleware
+
+guard = PolicyGuard.from_yaml("policy.yaml")
+mcp = FastMCP("SupportTools")
+mcp.add_middleware(ToolCurbFastMCPMiddleware(guard))
+```
+
+- **OpenAI Agents SDK (`ToolInputGuardrail` + `ToolOutputGuardrail` / `guard_agent`)** — [openai_agents.py](https://github.com/Thamaraikannan-v/toolcurb/blob/main/src/toolcurb/adapters/openai_agents.py) (powered by `PolicyGuard.pre_execute()` / `post_execute()`):
+
+```python
+from agents import Agent
+from toolcurb import PolicyGuard
+from toolcurb.adapters.openai_agents import ToolCurbOpenAIAdapter
+
+guard = PolicyGuard.from_yaml("policy.yaml")
+adapter = ToolCurbOpenAIAdapter(guard)
+
+agent = adapter.guard_agent(
+    Agent(name="Support", instructions="...", tools=[get_ticket, db_query, http_fetch])
+)
 ```
 
 For file-based policies (`PolicyGuard.from_yaml("policy.yaml")`), see [`examples/policy.yaml`](https://github.com/Thamaraikannan-v/toolcurb/blob/main/examples/policy.yaml) and [`examples/prompt_injection_demo.py`](https://github.com/Thamaraikannan-v/toolcurb/blob/main/examples/prompt_injection_demo.py).

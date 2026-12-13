@@ -5,6 +5,16 @@ All notable changes to `toolcurb` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-13
+
+### Added
+
+- Two-phase `PolicyGuard` execution seam (`ExecutionTicket`, `pre_execute()`, `post_execute()`) unifying circuit breakers, per-session locks, taint tracking, output redaction, and audit logging across both around-wrapper and split input/output guardrail frameworks.
+- Optional lazy-imported framework adapters (zero new core dependencies; optional extras `toolcurb[langgraph]`, `toolcurb[fastmcp]`, `toolcurb[openai-agents]`):
+  - **LangGraph (`toolcurb.adapters.langgraph.ToolCurbLangGraphAdapter`)**: `awrap_tool_call` / `wrap_tool_call` for `ToolNode` and `AgentMiddleware`, automatic `configurable.thread_id` session scoping, error `ToolMessage` returns, and non-mutating redaction of `ToolMessage` (`content` + `artifact`) and `Command.update["messages"]` while preserving `goto` routing.
+  - **FastMCP (`toolcurb.adapters.fastmcp.ToolCurbFastMCPMiddleware`)**: `on_call_tool` middleware preserving `ToolResult`, raising `ToolError` on policy/overflow denial, cross-request session scoping via `_session_scope_key()` (supporting FastMCP 4.x stateless connections) with fallback to `fastmcp_context.session_id`, and scrubbing both `content` and `structured_content` (with JSON mirror sync).
+  - **OpenAI Agents SDK (`toolcurb.adapters.openai_agents.ToolCurbOpenAIAdapter`)**: `ToolInputGuardrail` / `ToolOutputGuardrail` backed by `pre_execute()` / `post_execute()`, bounded TTL ticket stashing, fail-closed JSON argument parsing, `reject_content` redacted-output substitution, and non-mutating idempotent `guard_agent()`.
+
 ## [0.4.0] - 2026-12-13
 
 ### Added
