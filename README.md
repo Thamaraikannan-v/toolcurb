@@ -38,6 +38,39 @@ rules:
     predicates: ["authorized_ticket_only"]  # Verify args.ticket_id against ctx.metadata
 ```
 
+### Break the Lethal Trifecta (Session Taints & Tool Sequences)
+
+With `version: "0.2"`, `toolcurb` also tracks **monotonic session taints** and **cross-turn tool sequences** in-process — blocking the Lethal Trifecta (*untrusted input + private data + external egress or state mutation*) with zero overhead on policies that do not enable session state:
+
+```yaml
+version: "0.2"
+tool_tags:
+  get_ticket: ["untrusted_input"]
+  "db_*": ["private_data"]
+  http_fetch: ["external_egress"]
+  billing_refund: ["state_mutation"]
+rules:
+  - id: block-lethal-trifecta-egress
+    effect: deny
+    tools: ["tag:external_egress"]
+    when_session:
+      has_all_taints: ["untrusted_input", "private_data"]
+    reason: External egress blocked after session accessed untrusted input and private data.
+  - id: approve-mutation-after-untrusted
+    effect: require_approval
+    tools: ["tag:state_mutation"]
+    when_session:
+      has_any_taint: ["untrusted_input"]
+    approval:
+      timeout_seconds: 60
+  - id: block-sql-after-web-then-ticket
+    effect: deny
+    tools: ["db_*"]
+    when_session:
+      after_sequence: ["web_fetch", "get_ticket"]
+    reason: Database queries are prohibited after this tool sequence.
+```
+
 ## Catch a Prompt Injection in 10 Seconds
 
 Run the zero-dependency local demo (`uv run python examples/prompt_injection_demo.py`):
@@ -162,6 +195,7 @@ For file-based policies (`PolicyGuard.from_yaml("policy.yaml")`), see [`examples
   - **URL spoofing blocked**: rejects `https://allowed.com@evil.com`, embedded credentials, backslash confusion (`\@`), trailing dots, CRLF/control chars, and non-HTTP(S) schemes (`file://`, `gopher://`).
   - **Path escapes blocked**: rejects relative paths, `../` traversal, sibling prefix collisions (`workspace-evil`), NUL bytes, and symlink escapes via `Path.resolve()` + `is_relative_to()`.
   - **Type confusion blocked**: rejects `bool`/`int` coercion (`True == 1` is `False`), numeric strings, `NaN`, and `±inf`.
+- **Session Taint Tracking & Cross-Turn Sequences** (`version: "0.2"`): Monotonic `tool_tags` (union across overlapping `fnmatchcase` globs), `tag:` selectors, `when_session` conditions (`has_all_taints`, `has_any_taint`, `lacks_taints`, `after_tools`, `after_all_tools`, `not_after_tools`, `after_sequence`), startup validation of declared tags, per-session lock serialization against parallel `asyncio.gather` races, and post-approval TOCTOU re-evaluation.
 - **Circuit Breakers**: Per-session call caps (`max_calls_per_run`), per-tool call caps (`max_calls_per_tool`, supporting exact names and fail-closed `fnmatch` globs), consecutive-denial session halts (`max_consecutive_denials`, latching on repeated policy denials or approval rejections to stop post-denial probing), USD cost caps, canonical-JSON loop detection (catches identical tool calls even when JSON keys are reordered), and per-tool failure cooldowns with half-open recovery.
 - **Fail-Closed Human Approvals**: Async `ApprovalHandler` with per-rule timeouts that denies execution on rejection, timeout, errors, or unconfigured handlers.
 - **Redacted JSONL Audit Trail**: Recursively masks sensitive argument keys (`api_key`, `password`, `token`, `secret`, `authorization`, or custom keys) before emitting audit events.

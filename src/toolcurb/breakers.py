@@ -7,9 +7,10 @@ import json
 import time
 from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from toolcurb.models import Decision, Effect, ToolCall
+from toolcurb.models import Decision, Effect, SessionSnapshot, ToolCall
 from toolcurb.policy import CircuitBreakersConfig
 
 
@@ -41,6 +42,32 @@ class StateStore(Protocol):
     ) -> int: ...
 
 
+class SessionStateStore(StateStore, Protocol):
+    async def get_session_snapshot(self, session_id: str) -> SessionSnapshot:
+        """Return an immutable snapshot of taints and executed tools for session_id."""
+        ...
+
+    async def record_session_execution(
+        self,
+        session_id: str,
+        tool: str,
+        taints: frozenset[str],
+        *,
+        history_limit: int = 1024,
+    ) -> SessionSnapshot:
+        """Atomically union taints, record tool in seen_tools and bounded tool_history."""
+        ...
+
+
+@dataclass(slots=True)
+class _SessionActivity:
+    taints: set[str] = field(default_factory=set)
+    seen_tools: set[str] = field(default_factory=set)
+    tool_history: list[str] = field(default_factory=list)
+    history_truncated: bool = False
+    snapshot: SessionSnapshot = field(default_factory=SessionSnapshot)
+
+
 class InMemoryStore:
     """Process-local async StateStore with an injectable clock for deterministic testing."""
 
@@ -52,6 +79,7 @@ class InMemoryStore:
         self._session_cost: dict[str, float] = {}
         self._session_hashes: dict[str, deque[str]] = {}
         self._session_consecutive_denials: dict[str, int] = {}
+        self._session_activity: dict[str, _SessionActivity] = {}
         self._tool_errors: dict[str, int] = {}
         self._tool_open_until: dict[str, float] = {}
 
@@ -124,6 +152,56 @@ class InMemoryStore:
             self._session_consecutive_denials[session_id] = denials
             return denials
 
+    async def get_session_snapshot(self, session_id: str) -> SessionSnapshot:
+        async with self._lock:
+            activity = self._session_activity.get(session_id)
+            if activity is None:
+                return SessionSnapshot()
+            return activity.snapshot
+
+    async def record_session_execution(
+        self,
+        session_id: str,
+        tool: str,
+        taints: frozenset[str],
+        *,
+        history_limit: int = 1024,
+    ) -> SessionSnapshot:
+        async with self._lock:
+            activity = self._session_activity.get(session_id)
+            if activity is None:
+                activity = _SessionActivity()
+                self._session_activity[session_id] = activity
+
+            taints_changed = bool(taints and not taints.issubset(activity.taints))
+            if taints_changed:
+                activity.taints.update(taints)
+
+            seen_changed = tool not in activity.seen_tools
+            if seen_changed:
+                activity.seen_tools.add(tool)
+
+            history_changed = False
+            truncated_changed = False
+            if len(activity.tool_history) < history_limit:
+                activity.tool_history.append(tool)
+                history_changed = True
+            elif not activity.history_truncated:
+                activity.history_truncated = True
+                truncated_changed = True
+
+            if taints_changed or seen_changed or history_changed or truncated_changed:
+                prev = activity.snapshot
+                activity.snapshot = SessionSnapshot(
+                    taints=frozenset(activity.taints) if taints_changed else prev.taints,
+                    seen_tools=frozenset(activity.seen_tools) if seen_changed else prev.seen_tools,
+                    tool_history=(
+                        tuple(activity.tool_history) if history_changed else prev.tool_history
+                    ),
+                    history_truncated=activity.history_truncated,
+                )
+            return activity.snapshot
+
 
 class CircuitBreakerManager:
     def __init__(self, config: CircuitBreakersConfig, store: StateStore) -> None:
@@ -144,22 +222,29 @@ class CircuitBreakerManager:
                     matched = (pattern, limit)
         return matched
 
+    async def check_consecutive_denials(self, session_id: str) -> Decision | None:
+        max_denials = self.config.max_consecutive_denials
+        if max_denials is None:
+            return None
+        denials = await self.store.get_consecutive_denials(session_id)
+        if denials >= max_denials:
+            return Decision(
+                effect=Effect.DENY,
+                rule_id=None,
+                reason=(
+                    f"Session '{session_id}' halted after {denials} consecutive "
+                    f"policy denials (limit: {max_denials})."
+                ),
+                breaker_tripped="consecutive_denials",
+            )
+        return None
+
     async def check_pre_call(
         self, call: ToolCall, call_hash: str, cost_usd: float = 0.0
     ) -> Decision | None:
-        max_denials = self.config.max_consecutive_denials
-        if max_denials is not None:
-            denials = await self.store.get_consecutive_denials(call.ctx.session_id)
-            if denials >= max_denials:
-                return Decision(
-                    effect=Effect.DENY,
-                    rule_id=None,
-                    reason=(
-                        f"Session '{call.ctx.session_id}' halted after {denials} consecutive "
-                        f"policy denials (limit: {max_denials})."
-                    ),
-                    breaker_tripped="consecutive_denials",
-                )
+        denial_decision = await self.check_consecutive_denials(call.ctx.session_id)
+        if denial_decision is not None:
+            return denial_decision
 
         if await self.store.is_tool_open(call.tool):
             return Decision(

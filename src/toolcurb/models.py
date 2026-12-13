@@ -41,6 +41,16 @@ class Decision:
     breaker_tripped: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class SessionSnapshot:
+    """Immutable view of a session's taint and execution history at evaluation time."""
+
+    taints: frozenset[str] = field(default_factory=frozenset)
+    seen_tools: frozenset[str] = field(default_factory=frozenset)
+    tool_history: tuple[str, ...] = ()
+    history_truncated: bool = False
+
+
 @dataclass(frozen=True)
 class AuditEvent:
     timestamp: str
@@ -57,6 +67,8 @@ class AuditEvent:
     duration_ms: float
     executed: bool
     error: str | None = None
+    session_taints: list[str] = field(default_factory=list)
+    taints_added: list[str] = field(default_factory=list)
 
 
 PredicateFn = Callable[[ToolCall], bool]

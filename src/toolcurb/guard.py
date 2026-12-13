@@ -4,13 +4,20 @@ import asyncio
 import functools
 import inspect
 import time
+import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from toolcurb.audit import AuditSink, redact_value
-from toolcurb.breakers import CircuitBreakerManager, InMemoryStore, StateStore, canonical_call_hash
+from toolcurb.breakers import (
+    CircuitBreakerManager,
+    InMemoryStore,
+    SessionStateStore,
+    StateStore,
+    canonical_call_hash,
+)
 from toolcurb.exceptions import (
     ApprovalRejectedError,
     CircuitOpenError,
@@ -24,10 +31,11 @@ from toolcurb.models import (
     Effect,
     OnDenyMode,
     PredicateFn,
+    SessionSnapshot,
     ToolCall,
     ToolContext,
 )
-from toolcurb.policy import PolicyConfig, PolicyEngine
+from toolcurb.policy import PolicyConfig, PolicyEngine, RuleConfig
 
 
 class PolicyGuard:
@@ -42,7 +50,23 @@ class PolicyGuard:
     ) -> None:
         self.policy = policy
         self.engine = PolicyEngine(policy, predicates=predicates)
-        self.breakers = CircuitBreakerManager(policy.circuit_breakers, store or InMemoryStore())
+        resolved_store = store or InMemoryStore()
+        self._store: StateStore = resolved_store
+        self._session_store: SessionStateStore | None = None
+        if policy.uses_session_state:
+            if not (
+                callable(getattr(resolved_store, "get_session_snapshot", None))
+                and callable(getattr(resolved_store, "record_session_execution", None))
+            ):
+                raise TypeError(
+                    "Policy uses session state (tool_tags or when_session), but the provided "
+                    "store does not implement get_session_snapshot and record_session_execution."
+                )
+            self._session_store = cast(SessionStateStore, resolved_store)
+        self._session_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
+        self.breakers = CircuitBreakerManager(policy.circuit_breakers, resolved_store)
         self._approval_handler = approval_handler
         self._audit_sink = audit_sink
 
@@ -82,9 +106,29 @@ class PolicyGuard:
             audit_sink=audit_sink,
         )
 
-    async def evaluate(self, tool: str, args: dict[str, Any], ctx: ToolContext) -> Decision:
-        """Dry-run policy evaluation without mutating circuit-breaker counters."""
-        decision, _ = self.engine.evaluate(ToolCall(tool=tool, args=args, ctx=ctx))
+    def _get_session_lock(self, session_id: str) -> asyncio.Lock:
+        lock = self._session_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[session_id] = lock
+        return lock
+
+    async def evaluate(
+        self,
+        tool: str,
+        args: dict[str, Any],
+        ctx: ToolContext,
+        *,
+        session_state: SessionSnapshot | None = None,
+    ) -> Decision:
+        """Dry-run policy evaluation without mutating circuit-breaker or session counters."""
+        snapshot: SessionSnapshot | None = session_state
+        if snapshot is None and self._session_store is not None:
+            snapshot = await self._session_store.get_session_snapshot(ctx.session_id)
+        decision, _ = self.engine.evaluate(
+            ToolCall(tool=tool, args=args, ctx=ctx),
+            session_state=snapshot,
+        )
         return decision
 
     async def _emit_audit(
@@ -96,6 +140,8 @@ class PolicyGuard:
         *,
         executed: bool,
         error: str | None = None,
+        session_taints: list[str] | None = None,
+        taints_added: list[str] | None = None,
     ) -> None:
         if self._audit_sink is None:
             return
@@ -116,6 +162,8 @@ class PolicyGuard:
             duration_ms=round(duration_ms, 3),
             executed=executed,
             error=error,
+            session_taints=session_taints if session_taints is not None else [],
+            taints_added=taints_added if taints_added is not None else [],
         )
         res = self._audit_sink.emit(event)
         if inspect.isawaitable(res):
@@ -131,6 +179,201 @@ class PolicyGuard:
             }
         raise exc_cls(decision)
 
+    async def _request_approval(
+        self,
+        call: ToolCall,
+        decision: Decision,
+        matched_rule: RuleConfig | None,
+    ) -> str | None:
+        if self._approval_handler is None:
+            return "Approval required but no approval_handler is configured."
+        timeout_s = (
+            matched_rule.approval.timeout_seconds
+            if matched_rule and matched_rule.approval
+            else 300.0
+        )
+        try:
+            approved = await asyncio.wait_for(
+                self._approval_handler.request_approval(call, decision),
+                timeout=timeout_s,
+            )
+        except TimeoutError:
+            return f"Approval timed out after {timeout_s}s."
+        except Exception as exc:
+            return f"Approval handler error: {type(exc).__name__}."
+        if approved is not True:
+            return "Human reviewer rejected tool execution."
+        return None
+
+    async def _invoke_handler(
+        self,
+        call: ToolCall,
+        decision: Decision,
+        args_hash: str,
+        start_ns: int,
+        handler: Callable[[dict[str, Any]], Any],
+        *,
+        session_taints: list[str] | None = None,
+        taints_added: list[str] | None = None,
+    ) -> Any:
+        try:
+            result = handler(call.args)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as exc:
+            await self.breakers.record_outcome(call.tool, ok=False)
+            await self._emit_audit(
+                call,
+                decision,
+                args_hash,
+                start_ns,
+                executed=True,
+                error=type(exc).__name__,
+                session_taints=session_taints,
+                taints_added=taints_added,
+            )
+            raise
+
+        await self.breakers.record_outcome(call.tool, ok=True)
+        await self._emit_audit(
+            call,
+            decision,
+            args_hash,
+            start_ns,
+            executed=True,
+            session_taints=session_taints,
+            taints_added=taints_added,
+        )
+        return result
+
+    async def _execute_with_session(
+        self,
+        call: ToolCall,
+        args_hash: str,
+        start_ns: int,
+        handler: Callable[[dict[str, Any]], Any],
+        cost_usd: float,
+        session_store: SessionStateStore,
+    ) -> Any:
+        session_id = call.ctx.session_id
+        session_lock = self._get_session_lock(session_id)
+        session_taints: list[str] = []
+        taints_added: list[str] = []
+        blocked: tuple[Decision, type[ToolCurbError]] | None = None
+        decision: Decision | None = None
+        matched_rule: RuleConfig | None = None
+
+        async with session_lock:
+            breaker_decision = await self.breakers.check_pre_call(
+                call, args_hash, cost_usd=cost_usd
+            )
+            snapshot = await session_store.get_session_snapshot(session_id)
+            session_taints = sorted(snapshot.taints)
+
+            if breaker_decision is not None:
+                blocked = (breaker_decision, CircuitOpenError)
+            else:
+                decision, matched_rule = self.engine.evaluate(call, session_state=snapshot)
+                if decision.effect == Effect.DENY:
+                    await self.breakers.record_policy_outcome(session_id, allowed=False)
+                    blocked = (decision, PolicyDeniedError)
+                elif decision.effect == Effect.ALLOW:
+                    call_taints = self.engine.resolve_tool_tags(call.tool)
+                    taints_added = sorted(call_taints - snapshot.taints)
+                    await session_store.record_session_execution(
+                        session_id,
+                        call.tool,
+                        call_taints,
+                        history_limit=self.policy.session_history_limit,
+                    )
+                    await self.breakers.record_policy_outcome(session_id, allowed=True)
+
+        if blocked is not None:
+            await self._emit_audit(
+                call,
+                blocked[0],
+                args_hash,
+                start_ns,
+                executed=False,
+                session_taints=session_taints,
+                taints_added=[],
+            )
+            return self._handle_block(blocked[0], blocked[1])
+
+        assert decision is not None
+        if decision.effect == Effect.REQUIRE_APPROVAL:
+            denied_reason = await self._request_approval(call, decision, matched_rule)
+            if denied_reason is not None:
+                denied = Decision(
+                    effect=Effect.DENY,
+                    rule_id=decision.rule_id,
+                    reason=denied_reason,
+                )
+                async with session_lock:
+                    await self.breakers.record_policy_outcome(session_id, allowed=False)
+                    fresh_snap = await session_store.get_session_snapshot(session_id)
+                    session_taints = sorted(fresh_snap.taints)
+                await self._emit_audit(
+                    call,
+                    denied,
+                    args_hash,
+                    start_ns,
+                    executed=False,
+                    session_taints=session_taints,
+                    taints_added=[],
+                )
+                return self._handle_block(denied, ApprovalRejectedError)
+
+            post_block: tuple[Decision, type[ToolCurbError]] | None = None
+            async with session_lock:
+                denial_breaker = await self.breakers.check_consecutive_denials(session_id)
+                fresh_snap = await session_store.get_session_snapshot(session_id)
+                session_taints = sorted(fresh_snap.taints)
+                if denial_breaker is not None:
+                    post_block = (denial_breaker, CircuitOpenError)
+                else:
+                    recheck_decision, _ = self.engine.evaluate(call, session_state=fresh_snap)
+                    if recheck_decision.effect == Effect.DENY:
+                        await self.breakers.record_policy_outcome(session_id, allowed=False)
+                        post_block = (recheck_decision, PolicyDeniedError)
+                    else:
+                        call_taints = self.engine.resolve_tool_tags(call.tool)
+                        taints_added = sorted(call_taints - fresh_snap.taints)
+                        await session_store.record_session_execution(
+                            session_id,
+                            call.tool,
+                            call_taints,
+                            history_limit=self.policy.session_history_limit,
+                        )
+                        await self.breakers.record_policy_outcome(session_id, allowed=True)
+                        decision = Decision(
+                            effect=Effect.ALLOW,
+                            rule_id=decision.rule_id,
+                            reason=f"Approved by human reviewer ({decision.rule_id}).",
+                        )
+
+            if post_block is not None:
+                await self._emit_audit(
+                    call,
+                    post_block[0],
+                    args_hash,
+                    start_ns,
+                    executed=False,
+                    session_taints=session_taints,
+                    taints_added=[],
+                )
+                return self._handle_block(post_block[0], post_block[1])
+
+        return await self._invoke_handler(
+            call,
+            decision,
+            args_hash,
+            start_ns,
+            handler,
+            session_taints=session_taints,
+            taints_added=taints_added,
+        )
+
     async def execute(
         self,
         tool: str,
@@ -143,6 +386,11 @@ class PolicyGuard:
         start_ns = time.perf_counter_ns()
         call = ToolCall(tool=tool, args=args, ctx=ctx)
         args_hash = canonical_call_hash(tool, args)
+
+        if self._session_store is not None:
+            return await self._execute_with_session(
+                call, args_hash, start_ns, handler, cost_usd, self._session_store
+            )
 
         breaker_decision = await self.breakers.check_pre_call(call, args_hash, cost_usd=cost_usd)
         if breaker_decision is not None:
@@ -157,28 +405,7 @@ class PolicyGuard:
             return self._handle_block(decision, PolicyDeniedError)
 
         if decision.effect == Effect.REQUIRE_APPROVAL:
-            denied_reason: str | None = None
-            if self._approval_handler is None:
-                denied_reason = "Approval required but no approval_handler is configured."
-            else:
-                timeout_s = (
-                    matched_rule.approval.timeout_seconds
-                    if matched_rule and matched_rule.approval
-                    else 300.0
-                )
-                try:
-                    approved = await asyncio.wait_for(
-                        self._approval_handler.request_approval(call, decision),
-                        timeout=timeout_s,
-                    )
-                except TimeoutError:
-                    denied_reason = f"Approval timed out after {timeout_s}s."
-                except Exception as exc:
-                    denied_reason = f"Approval handler error: {type(exc).__name__}."
-                else:
-                    if approved is not True:
-                        denied_reason = "Human reviewer rejected tool execution."
-
+            denied_reason = await self._request_approval(call, decision, matched_rule)
             if denied_reason is not None:
                 denied = Decision(
                     effect=Effect.DENY,
@@ -196,21 +423,7 @@ class PolicyGuard:
             )
 
         await self.breakers.record_policy_outcome(ctx.session_id, allowed=True)
-
-        try:
-            result = handler(args)
-            if inspect.isawaitable(result):
-                result = await result
-        except Exception as exc:
-            await self.breakers.record_outcome(tool, ok=False)
-            await self._emit_audit(
-                call, decision, args_hash, start_ns, executed=True, error=type(exc).__name__
-            )
-            raise
-
-        await self.breakers.record_outcome(tool, ok=True)
-        await self._emit_audit(call, decision, args_hash, start_ns, executed=True)
-        return result
+        return await self._invoke_handler(call, decision, args_hash, start_ns, handler)
 
     def protect(
         self, tool: str, *, cost_usd: float = 0.0

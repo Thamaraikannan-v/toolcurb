@@ -1,5 +1,11 @@
 from toolcurb.audit import AuditSink, InMemoryAuditSink, JsonlAuditSink, redact_value
-from toolcurb.breakers import CircuitBreakerManager, InMemoryStore, StateStore, canonical_call_hash
+from toolcurb.breakers import (
+    CircuitBreakerManager,
+    InMemoryStore,
+    SessionStateStore,
+    StateStore,
+    canonical_call_hash,
+)
 from toolcurb.exceptions import (
     ApprovalRejectedError,
     CircuitOpenError,
@@ -15,12 +21,13 @@ from toolcurb.models import (
     Effect,
     OnDenyMode,
     PredicateFn,
+    SessionSnapshot,
     ToolCall,
     ToolContext,
 )
-from toolcurb.policy import PolicyConfig, PolicyEngine
+from toolcurb.policy import PolicyConfig, PolicyEngine, SessionCondition
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "ApprovalHandler",
@@ -41,6 +48,9 @@ __all__ = [
     "PolicyEngine",
     "PolicyGuard",
     "PredicateFn",
+    "SessionCondition",
+    "SessionSnapshot",
+    "SessionStateStore",
     "StateStore",
     "ToolCall",
     "ToolContext",

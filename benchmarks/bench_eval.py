@@ -93,6 +93,54 @@ async def bench_guard_execute(policy: PolicyConfig) -> tuple[list[float], float]
     return samples_us, total_s
 
 
+async def bench_guard_execute_with_session(policy: PolicyConfig) -> tuple[list[float], float]:
+    base_data = policy.model_dump()
+    base_data["version"] = "0.2"
+    base_data["circuit_breakers"]["max_calls_per_run"] = 100
+    base_data["circuit_breakers"]["max_cost_usd_per_run"] = 1_000_000.0
+    base_data["tool_tags"] = {
+        "get_ticket": ["untrusted_input"],
+        "db.*": ["private_data"],
+        "billing.refund": ["state_mutation"],
+    }
+    base_data["rules"].append(
+        {
+            "id": "block-trifecta-refund",
+            "effect": "deny",
+            "tools": ["tag:state_mutation"],
+            "when_session": {"has_all_taints": ["untrusted_input", "private_data"]},
+            "reason": "Blocked after untrusted input and private data.",
+        }
+    )
+    session_policy = PolicyConfig.from_dict(base_data)
+    guard = PolicyGuard(session_policy, audit_sink=InMemoryAuditSink())
+
+    # Simulate realistic 20-call agent sessions with active taint & history updates.
+    for i in range(WARMUP):
+        ctx = ToolContext(
+            session_id=f"bench-warm-{i // 20}", actor_role="support_agent", tenant_id="acme"
+        )
+        await guard.execute(
+            "billing.refund",
+            {"amount_usd": 25, "currency": "USD", "request_id": f"warm-{i}"},
+            ctx,
+            lambda a: "ok",
+        )
+
+    samples_us: list[float] = []
+    batch_start = time.perf_counter()
+    for i in range(ITERATIONS):
+        ctx = ToolContext(
+            session_id=f"bench-taint-{i // 20}", actor_role="support_agent", tenant_id="acme"
+        )
+        args = {"amount_usd": 25, "currency": "USD", "request_id": f"req-{i}"}
+        t0 = time.perf_counter_ns()
+        await guard.execute("billing.refund", args, ctx, lambda a: "ok")
+        samples_us.append((time.perf_counter_ns() - t0) / 1_000.0)
+    total_s = time.perf_counter() - batch_start
+    return samples_us, total_s
+
+
 async def main() -> None:
     policy = PolicyConfig.from_yaml_file(POLICY_PATH)
     engine = PolicyEngine(policy)
@@ -112,6 +160,7 @@ async def main() -> None:
     allow_us, allow_s = bench_engine_evaluate(engine, allow_call)
     deny_us, deny_s = bench_engine_evaluate(engine, deny_call)
     exec_us, exec_s = await bench_guard_execute(policy)
+    session_us, session_s = await bench_guard_execute_with_session(policy)
 
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     os_info = f"{platform.system()} {platform.release()} ({platform.machine()})"
@@ -129,6 +178,7 @@ async def main() -> None:
     print(_format_row("PolicyEngine.evaluate (allow)", allow_us, allow_s))
     print(_format_row("PolicyEngine.evaluate (deny regex)", deny_us, deny_s))
     print(_format_row("PolicyGuard.execute (full + audit)", exec_us, exec_s))
+    print(_format_row("PolicyGuard.execute (session taint)", session_us, session_s))
 
 
 if __name__ == "__main__":

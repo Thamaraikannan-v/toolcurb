@@ -5,6 +5,22 @@ All notable changes to `toolcurb` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-13
+
+### Added
+
+- Deterministic **session taint tracking** and **cross-turn tool-sequence rules** (`version: "0.2"` policy syntax, backward-compatible with `version: "0.1"`):
+  - `tool_tags` mapping (union semantics across overlapping `fnmatchcase` globs) and `tag:<name>` selectors in `rule.tools` with fail-closed startup validation for undeclared tags and YAML bool/type coercion.
+  - `SessionCondition` (`when_session`) supporting `has_all_taints`, `has_any_taint`, `lacks_taints`, `after_tools`, `after_all_tools`, `not_after_tools`, and non-contiguous subsequence `after_sequence` (failing closed when `history_truncated=True`).
+  - `SessionSnapshot` and `SessionStateStore` sub-protocol implemented by `InMemoryStore` (`get_session_snapshot`, `record_session_execution`) with bounded `session_history_limit`, monotonic `taints`, and exact `seen_tools`.
+  - Per-session `asyncio.Lock` serialization (backed by `weakref.WeakValueDictionary` so idle session locks are automatically garbage-collected) in `PolicyGuard.execute` (zero overhead when `policy.uses_session_state` is `False`), pre-handler taint commits, post-approval TOCTOU re-evaluation, fail-closed `PolicyGuard.__init__` store check, and `PolicyGuard.evaluate(..., session_state=...)` dry-run support.
+  - Optional `session_taints` and `taints_added` fields on `AuditEvent`.
+- Added session-taint execution benchmark case to `benchmarks/bench_eval.py`.
+
+### Documentation
+
+- Documented Lethal Trifecta session taint tracking and cross-turn sequence rules in `README.md` and `THREAT_MODEL.md`.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added
