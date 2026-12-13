@@ -141,6 +141,56 @@ async def bench_guard_execute_with_session(policy: PolicyConfig) -> tuple[list[f
     return samples_us, total_s
 
 
+async def bench_guard_execute_with_pii_redaction(
+    policy: PolicyConfig,
+) -> tuple[list[float], float]:
+    base_data = policy.model_dump()
+    base_data["version"] = "0.3"
+    base_data["circuit_breakers"]["max_calls_per_run"] = WARMUP + ITERATIONS + 100
+    base_data["circuit_breakers"]["max_cost_usd_per_run"] = 1_000_000.0
+    base_data["output_redaction"] = {
+        "enabled": True,
+        "on_overflow": "truncate",
+        "redact_keys": ["password", "secret_token", "ssn", "api_key"],
+        "scrub_detectors": ["looks_like_ssn", "looks_like_card", "looks_like_secret"],
+    }
+    base_data["rules"].append(
+        {
+            "id": "block-sensitive-refund-note",
+            "effect": "deny",
+            "tools": ["billing.refund"],
+            "when_any_arg": {
+                "detectors": ["looks_like_ssn", "looks_like_card", "looks_like_secret"],
+            },
+            "reason": "Blocked sensitive payload.",
+        }
+    )
+    pii_policy = PolicyConfig.from_dict(base_data)
+    guard = PolicyGuard(pii_policy, audit_sink=InMemoryAuditSink())
+    ctx = ToolContext(session_id="bench-pii", actor_role="support_agent", tenant_id="acme")
+
+    def _handler(_: dict[str, object]) -> dict[str, str]:
+        return {"status": "refunded", "note": "Customer refund issued cleanly"}
+
+    for i in range(WARMUP):
+        await guard.execute(
+            "billing.refund",
+            {"amount_usd": 25, "currency": "USD", "request_id": f"warm-{i}"},
+            ctx,
+            _handler,
+        )
+
+    samples_us: list[float] = []
+    batch_start = time.perf_counter()
+    for i in range(ITERATIONS):
+        args = {"amount_usd": 25, "currency": "USD", "request_id": f"req-{i}"}
+        t0 = time.perf_counter_ns()
+        await guard.execute("billing.refund", args, ctx, _handler)
+        samples_us.append((time.perf_counter_ns() - t0) / 1_000.0)
+    total_s = time.perf_counter() - batch_start
+    return samples_us, total_s
+
+
 async def main() -> None:
     policy = PolicyConfig.from_yaml_file(POLICY_PATH)
     engine = PolicyEngine(policy)
@@ -161,6 +211,7 @@ async def main() -> None:
     deny_us, deny_s = bench_engine_evaluate(engine, deny_call)
     exec_us, exec_s = await bench_guard_execute(policy)
     session_us, session_s = await bench_guard_execute_with_session(policy)
+    pii_us, pii_s = await bench_guard_execute_with_pii_redaction(policy)
 
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     os_info = f"{platform.system()} {platform.release()} ({platform.machine()})"
@@ -179,6 +230,7 @@ async def main() -> None:
     print(_format_row("PolicyEngine.evaluate (deny regex)", deny_us, deny_s))
     print(_format_row("PolicyGuard.execute (full + audit)", exec_us, exec_s))
     print(_format_row("PolicyGuard.execute (session taint)", session_us, session_s))
+    print(_format_row("PolicyGuard.execute (PII + redact)", pii_us, pii_s))
 
 
 if __name__ == "__main__":

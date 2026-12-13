@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import copy
+import dataclasses
 import functools
 import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Protocol
 
-from toolcurb.guard import PolicyGuard
+from toolcurb.guard import PolicyGuard, _BlockedResult
 from toolcurb.models import ToolContext
 
 MCPToolHandler = Callable[[str, dict[str, Any]], Any]
@@ -27,6 +29,40 @@ def format_mcp_block_result(block_payload: Mapping[str, Any]) -> dict[str, Any]:
         "content": [{"type": "text", "text": error_message}],
         "structuredContent": dict(block_payload),
     }
+
+
+def _copy_with_updates(obj: Any, updates: dict[str, Any]) -> Any:
+    if hasattr(obj, "model_copy") and callable(obj.model_copy):
+        return obj.model_copy(update=updates)
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return dataclasses.replace(obj, **updates)
+    cloned = copy.copy(obj)
+    for attr, val in updates.items():
+        setattr(cloned, attr, val)
+    return cloned
+
+
+def redact_mcp_object(obj: Any, walk: Callable[[Any], Any]) -> tuple[Any, bool]:
+    """Non-mutating object redactor for duck-typed MCP CallToolResult and TextContent objects."""
+    if getattr(obj, "type", None) == "text" and isinstance(getattr(obj, "text", None), str):
+        new_text = walk(obj.text)
+        return _copy_with_updates(obj, {"text": new_text}), True
+
+    updates: dict[str, Any] = {}
+    handled = False
+    content = getattr(obj, "content", None)
+    if isinstance(content, (list, tuple)):
+        updates["content"] = walk(content)
+        handled = True
+    for attr in ("structuredContent", "structured_content"):
+        structured = getattr(obj, attr, None)
+        if structured is not None:
+            updates[attr] = walk(structured)
+            handled = True
+
+    if handled:
+        return _copy_with_updates(obj, updates), True
+    return obj, False
 
 
 class GuardedMCPSession:
@@ -109,11 +145,8 @@ class MCPToolGuard:
         policy_tool = self.resolve_tool_name(name)
         args = dict(arguments) if arguments is not None else {}
         resolved_cost = self._resolve_cost(name, policy_tool, cost_usd)
-        handler_invoked = False
 
         def _dispatch(validated_args: dict[str, Any]) -> Any:
-            nonlocal handler_invoked
-            handler_invoked = True
             return handler(name, validated_args)
 
         result = await self.guard.execute(
@@ -122,13 +155,9 @@ class MCPToolGuard:
             ctx=ctx,
             handler=_dispatch,
             cost_usd=resolved_cost,
+            output_object_redactor=redact_mcp_object,
         )
-        if (
-            self._mcp_error_format
-            and not handler_invoked
-            and isinstance(result, Mapping)
-            and result.get("blocked") is True
-        ):
+        if self._mcp_error_format and isinstance(result, _BlockedResult):
             return format_mcp_block_result(result)
         return result
 

@@ -69,6 +69,8 @@ class AuditEvent:
     error: str | None = None
     session_taints: list[str] = field(default_factory=list)
     taints_added: list[str] = field(default_factory=list)
+    output_redacted: bool = False
+    redacted_detectors: list[str] = field(default_factory=list)
 
 
 PredicateFn = Callable[[ToolCall], bool]

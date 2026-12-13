@@ -5,6 +5,23 @@ All notable changes to `toolcurb` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-13
+
+### Added
+
+- Shared pure-Python **PII & Secret Protection** engine (`src/toolcurb/pii.py`) with zero new runtime dependencies:
+  - Built-in linear-time detectors (`looks_like_ssn`, Luhn-validated `looks_like_card`, high-signal `looks_like_secret`) plus custom `Detector` / `RegexDetector` registration on `PolicyGuard(..., detectors=...)` and `PolicyEngine`.
+  - Pre-scan normalization (zero-width & soft-hyphen stripping, NFKC full-width digit folding, single-pass URL unquoting for input rules) with original-span mapping during output redaction.
+  - Field-level PII operators (`looks_like_ssn`, `looks_like_card`, `looks_like_secret`) in `when` and whole-payload recursive `when_any_arg` rules (scanning nested structures and dict keys with fail-closed `max_depth` / `max_scan_chars` overflow behavior).
+  - Non-mutating post-handler `output_redaction` (`version: "0.3"`, zero overhead when disabled) with global defaults, `fnmatchcase` `per_tool` overrides, boundary-safe `on_overflow: "truncate"` or fail-closed `on_overflow: "deny"`, and `on_redact_add_taint` bridging into `v0.3.0` monotonic session taints via `SessionStateStore.add_session_taints`.
+  - Privacy-preserving `AuditEvent` metadata fields (`output_redacted`, `redacted_detectors`) that never log raw matched secrets.
+  - Non-mutating MCP `CallToolResult` / `TextContent` scrubbing in `MCPToolGuard` (`redact_mcp_object`) supporting both dataclass and Pydantic v2 MCP response objects as well as post-handler overflow blocks.
+- Added `PolicyGuard.execute (PII + redact)` benchmark row to `benchmarks/bench_eval.py`.
+
+### Documentation
+
+- Documented pre-call PII blocking and post-call `output_redaction` in `README.md` and `THREAT_MODEL.md`.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added

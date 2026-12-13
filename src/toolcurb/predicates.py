@@ -7,7 +7,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from toolcurb.models import ToolCall
+from toolcurb.models import Effect, ToolCall
+from toolcurb.pii import BUILTIN_DETECTORS, scan_value_for_detectors
+
+PII_OPERATORS: frozenset[str] = frozenset(BUILTIN_DETECTORS.keys())
 
 SUPPORTED_OPERATORS: frozenset[str] = frozenset(
     {
@@ -22,6 +25,7 @@ SUPPORTED_OPERATORS: frozenset[str] = frozenset(
         "matches",
         "host_in",
         "path_under",
+        *PII_OPERATORS,
     }
 )
 
@@ -109,7 +113,13 @@ def _check_path_under(value: Any, allowed_root: str) -> bool:
     return resolved_target.is_relative_to(resolved_base)
 
 
-def evaluate_operator(operator: str, value: Any, expected: Any) -> bool:
+def evaluate_operator(
+    operator: str,
+    value: Any,
+    expected: Any,
+    *,
+    effect: Effect | None = None,
+) -> bool:
     """Evaluate a single hardened predicate operator. Fails closed on type mismatches."""
     if operator == "eq":
         return _strict_eq(value, expected)
@@ -128,6 +138,19 @@ def evaluate_operator(operator: str, value: Any, expected: Any) -> bool:
         if operator == "gt":
             return num > bound
         return num >= bound
+
+    if operator in BUILTIN_DETECTORS:
+        if not isinstance(expected, bool):
+            return False
+        if not isinstance(value, (str, Mapping, list, tuple)):
+            return False
+        detector = BUILTIN_DETECTORS[operator]
+        scan = scan_value_for_detectors(value, [detector], unquote_urls=True)
+        if scan.overflowed:
+            if effect is None:
+                return expected is True
+            return effect != Effect.ALLOW
+        return bool(scan.matched_detectors) is expected
 
     if operator == "in":
         if not isinstance(expected, list):
@@ -157,13 +180,18 @@ def evaluate_operator(operator: str, value: Any, expected: Any) -> bool:
     return False
 
 
-def matches_when(call: ToolCall, when: Mapping[str, Mapping[str, Any]]) -> bool:
+def matches_when(
+    call: ToolCall,
+    when: Mapping[str, Mapping[str, Any]],
+    *,
+    effect: Effect | None = None,
+) -> bool:
     """Return True only if every field and operator constraint matches."""
     for field_path, checks in when.items():
         found, value = resolve_field(call, field_path)
         if not found:
             return False
         for operator, expected in checks.items():
-            if not evaluate_operator(operator, value, expected):
+            if not evaluate_operator(operator, value, expected, effect=effect):
                 return False
     return True

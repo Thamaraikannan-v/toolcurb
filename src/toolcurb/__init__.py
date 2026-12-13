@@ -25,29 +25,41 @@ from toolcurb.models import (
     ToolCall,
     ToolContext,
 )
-from toolcurb.policy import PolicyConfig, PolicyEngine, SessionCondition
+from toolcurb.pii import BUILTIN_DETECTORS, Detector, RegexDetector
+from toolcurb.policy import (
+    OutputRedactionConfig,
+    PolicyConfig,
+    PolicyEngine,
+    SessionCondition,
+    ToolOutputRedactionConfig,
+    WhenAnyArgConfig,
+)
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "ApprovalHandler",
     "ApprovalRejectedError",
     "AuditEvent",
     "AuditSink",
+    "BUILTIN_DETECTORS",
     "CircuitBreakerManager",
     "CircuitOpenError",
     "Decision",
+    "Detector",
     "Effect",
     "InMemoryAuditSink",
     "InMemoryStore",
     "JsonlAuditSink",
     "OnDenyMode",
+    "OutputRedactionConfig",
     "PolicyConfig",
     "PolicyConfigError",
     "PolicyDeniedError",
     "PolicyEngine",
     "PolicyGuard",
     "PredicateFn",
+    "RegexDetector",
     "SessionCondition",
     "SessionSnapshot",
     "SessionStateStore",
@@ -55,6 +67,8 @@ __all__ = [
     "ToolCall",
     "ToolContext",
     "ToolCurbError",
+    "ToolOutputRedactionConfig",
+    "WhenAnyArgConfig",
     "__version__",
     "canonical_call_hash",
     "redact_value",

@@ -58,6 +58,14 @@ class SessionStateStore(StateStore, Protocol):
         """Atomically union taints, record tool in seen_tools and bounded tool_history."""
         ...
 
+    async def add_session_taints(
+        self,
+        session_id: str,
+        taints: frozenset[str],
+    ) -> SessionSnapshot:
+        """Atomically union additional monotonic taints without appending to tool_history."""
+        ...
+
 
 @dataclass(slots=True)
 class _SessionActivity:
@@ -199,6 +207,27 @@ class InMemoryStore:
                         tuple(activity.tool_history) if history_changed else prev.tool_history
                     ),
                     history_truncated=activity.history_truncated,
+                )
+            return activity.snapshot
+
+    async def add_session_taints(
+        self,
+        session_id: str,
+        taints: frozenset[str],
+    ) -> SessionSnapshot:
+        async with self._lock:
+            activity = self._session_activity.get(session_id)
+            if activity is None:
+                activity = _SessionActivity()
+                self._session_activity[session_id] = activity
+            if taints and not taints.issubset(activity.taints):
+                activity.taints.update(taints)
+                prev = activity.snapshot
+                activity.snapshot = SessionSnapshot(
+                    taints=frozenset(activity.taints),
+                    seen_tools=prev.seen_tools,
+                    tool_history=prev.tool_history,
+                    history_truncated=prev.history_truncated,
                 )
             return activity.snapshot
 

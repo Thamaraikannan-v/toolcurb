@@ -71,6 +71,37 @@ rules:
     reason: Database queries are prohibited after this tool sequence.
 ```
 
+### Block PII & Scrub Tool Outputs (Pre-Call + Post-Call)
+
+With `version: "0.3"`, `toolcurb` runs a shared pure-Python PII/secret scanner across **outbound tool inputs** (`when` field predicates + whole-payload `when_any_arg`) and **inbound tool outputs** (`output_redaction`, including MCP `CallToolResult`/`TextContent` responses) — catching zero-width characters, NFKC full-width digits, and URL-encoded smuggling, while optionally attaching session taints when sensitive output is redacted:
+
+```yaml
+version: "0.3"
+defaults:
+  effect: deny
+  on_deny: return_error
+output_redaction:
+  enabled: true
+  on_overflow: truncate
+  replacement: "[REDACTED]"
+  redact_keys: ["password", "secret_token", "ssn", "api_key"]
+  scrub_detectors: ["looks_like_ssn", "looks_like_card", "looks_like_secret"]
+  per_tool:
+    "db_*":
+      redact_keys: ["email", "phone", "card_last4", "secret_token"]
+      on_redact_add_taint: "private_data"
+rules:
+  - id: allow-outbound
+    effect: allow
+    tools: ["http_fetch", "send_email"]
+  - id: block-sensitive-egress
+    effect: deny
+    tools: ["http_fetch", "send_email"]
+    when_any_arg:
+      detectors: ["looks_like_ssn", "looks_like_card", "looks_like_secret"]
+    reason: "Blocked outbound call: payload matched sensitive PII or secret pattern."
+```
+
 ## Catch a Prompt Injection in 10 Seconds
 
 Run the zero-dependency local demo (`uv run python examples/prompt_injection_demo.py`):
@@ -195,6 +226,7 @@ For file-based policies (`PolicyGuard.from_yaml("policy.yaml")`), see [`examples
   - **URL spoofing blocked**: rejects `https://allowed.com@evil.com`, embedded credentials, backslash confusion (`\@`), trailing dots, CRLF/control chars, and non-HTTP(S) schemes (`file://`, `gopher://`).
   - **Path escapes blocked**: rejects relative paths, `../` traversal, sibling prefix collisions (`workspace-evil`), NUL bytes, and symlink escapes via `Path.resolve()` + `is_relative_to()`.
   - **Type confusion blocked**: rejects `bool`/`int` coercion (`True == 1` is `False`), numeric strings, `NaN`, and `±inf`.
+- **PII & Secret Protection** (`version: "0.3"`): Shared zero-dependency scanner (`looks_like_ssn`, Luhn-validated `looks_like_card`, high-signal `looks_like_secret`, plus custom `detectors` via `RegexDetector`/`Detector`) with zero-width/NFKC/URL-unquote normalization, bounded `max_depth`/`max_scan_chars` fail-closed overflow protection, whole-payload `when_any_arg` blocking, non-mutating post-call `output_redaction` (with `per_tool` overrides, `on_redact_add_taint` session-memory bridging, and MCP `CallToolResult`/`TextContent` scrubbing), and metadata-only `AuditEvent` fields (`output_redacted`, `redacted_detectors`).
 - **Session Taint Tracking & Cross-Turn Sequences** (`version: "0.2"`): Monotonic `tool_tags` (union across overlapping `fnmatchcase` globs), `tag:` selectors, `when_session` conditions (`has_all_taints`, `has_any_taint`, `lacks_taints`, `after_tools`, `after_all_tools`, `not_after_tools`, `after_sequence`), startup validation of declared tags, per-session lock serialization against parallel `asyncio.gather` races, and post-approval TOCTOU re-evaluation.
 - **Circuit Breakers**: Per-session call caps (`max_calls_per_run`), per-tool call caps (`max_calls_per_tool`, supporting exact names and fail-closed `fnmatch` globs), consecutive-denial session halts (`max_consecutive_denials`, latching on repeated policy denials or approval rejections to stop post-denial probing), USD cost caps, canonical-JSON loop detection (catches identical tool calls even when JSON keys are reordered), and per-tool failure cooldowns with half-open recovery.
 - **Fail-Closed Human Approvals**: Async `ApprovalHandler` with per-rule timeouts that denies execution on rejection, timeout, errors, or unconfigured handlers.

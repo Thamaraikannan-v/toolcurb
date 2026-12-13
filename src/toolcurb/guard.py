@@ -35,7 +35,12 @@ from toolcurb.models import (
     ToolCall,
     ToolContext,
 )
+from toolcurb.pii import Detector, ObjectRedactor, redact_output_value
 from toolcurb.policy import PolicyConfig, PolicyEngine, RuleConfig
+
+
+class _BlockedResult(dict[str, Any]):
+    """Internal dict subclass tagging block payloads produced by PolicyGuard."""
 
 
 class PolicyGuard:
@@ -46,23 +51,33 @@ class PolicyGuard:
         store: StateStore | None = None,
         approval_handler: ApprovalHandler | None = None,
         predicates: Mapping[str, PredicateFn] | None = None,
+        detectors: Mapping[str, Detector] | None = None,
         audit_sink: AuditSink | None = None,
     ) -> None:
         self.policy = policy
-        self.engine = PolicyEngine(policy, predicates=predicates)
+        self.engine = PolicyEngine(policy, predicates=predicates, detectors=detectors)
         resolved_store = store or InMemoryStore()
         self._store: StateStore = resolved_store
         self._session_store: SessionStateStore | None = None
         if policy.uses_session_state:
-            if not (
-                callable(getattr(resolved_store, "get_session_snapshot", None))
-                and callable(getattr(resolved_store, "record_session_execution", None))
+            has_core = callable(getattr(resolved_store, "get_session_snapshot", None)) and callable(
+                getattr(resolved_store, "record_session_execution", None)
+            )
+            if not has_core:
+                raise TypeError(
+                    "Policy uses session state (tool_tags, when_session, or "
+                    "on_redact_add_taint), but the provided store does not implement "
+                    "get_session_snapshot and record_session_execution."
+                )
+            if policy._redaction_taint_names() and not callable(
+                getattr(resolved_store, "add_session_taints", None)
             ):
                 raise TypeError(
-                    "Policy uses session state (tool_tags or when_session), but the provided "
-                    "store does not implement get_session_snapshot and record_session_execution."
+                    "Policy uses output_redaction on_redact_add_taint, but the provided "
+                    "store does not implement add_session_taints."
                 )
             self._session_store = cast(SessionStateStore, resolved_store)
+        self._uses_output_redaction = policy.uses_output_redaction
         self._session_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
@@ -78,6 +93,7 @@ class PolicyGuard:
         store: StateStore | None = None,
         approval_handler: ApprovalHandler | None = None,
         predicates: Mapping[str, PredicateFn] | None = None,
+        detectors: Mapping[str, Detector] | None = None,
         audit_sink: AuditSink | None = None,
     ) -> PolicyGuard:
         return cls(
@@ -85,6 +101,7 @@ class PolicyGuard:
             store=store,
             approval_handler=approval_handler,
             predicates=predicates,
+            detectors=detectors,
             audit_sink=audit_sink,
         )
 
@@ -96,6 +113,7 @@ class PolicyGuard:
         store: StateStore | None = None,
         approval_handler: ApprovalHandler | None = None,
         predicates: Mapping[str, PredicateFn] | None = None,
+        detectors: Mapping[str, Detector] | None = None,
         audit_sink: AuditSink | None = None,
     ) -> PolicyGuard:
         return cls(
@@ -103,6 +121,7 @@ class PolicyGuard:
             store=store,
             approval_handler=approval_handler,
             predicates=predicates,
+            detectors=detectors,
             audit_sink=audit_sink,
         )
 
@@ -142,6 +161,8 @@ class PolicyGuard:
         error: str | None = None,
         session_taints: list[str] | None = None,
         taints_added: list[str] | None = None,
+        output_redacted: bool = False,
+        redacted_detectors: list[str] | None = None,
     ) -> None:
         if self._audit_sink is None:
             return
@@ -164,6 +185,8 @@ class PolicyGuard:
             error=error,
             session_taints=session_taints if session_taints is not None else [],
             taints_added=taints_added if taints_added is not None else [],
+            output_redacted=output_redacted,
+            redacted_detectors=redacted_detectors if redacted_detectors is not None else [],
         )
         res = self._audit_sink.emit(event)
         if inspect.isawaitable(res):
@@ -171,12 +194,14 @@ class PolicyGuard:
 
     def _handle_block(self, decision: Decision, exc_cls: type[ToolCurbError]) -> dict[str, Any]:
         if self.policy.defaults.on_deny == OnDenyMode.RETURN_ERROR:
-            return {
-                "blocked": True,
-                "error": decision.reason,
-                "rule_id": decision.rule_id,
-                "breaker_tripped": decision.breaker_tripped,
-            }
+            return _BlockedResult(
+                {
+                    "blocked": True,
+                    "error": decision.reason,
+                    "rule_id": decision.rule_id,
+                    "breaker_tripped": decision.breaker_tripped,
+                }
+            )
         raise exc_cls(decision)
 
     async def _request_approval(
@@ -215,6 +240,7 @@ class PolicyGuard:
         *,
         session_taints: list[str] | None = None,
         taints_added: list[str] | None = None,
+        output_object_redactor: ObjectRedactor | None = None,
     ) -> Any:
         try:
             result = handler(call.args)
@@ -235,6 +261,76 @@ class PolicyGuard:
             raise
 
         await self.breakers.record_outcome(call.tool, ok=True)
+
+        output_redacted = False
+        redacted_detectors: list[str] = []
+        final_taints_added = list(taints_added) if taints_added is not None else []
+
+        if self._uses_output_redaction:
+            effective = self.engine.resolve_output_redaction(call.tool)
+            if effective is not None and effective.enabled:
+                redacted_val, redaction_info = redact_output_value(
+                    result,
+                    redact_keys=effective.redact_keys,
+                    detectors=effective.detectors,
+                    replacement=effective.replacement,
+                    max_depth=effective.max_depth,
+                    max_scan_chars=effective.max_scan_chars,
+                    on_overflow=effective.on_overflow,
+                    object_redactor=output_object_redactor,
+                )
+                redacted_detectors = list(redaction_info.matched_detectors)
+                if redaction_info.overflowed and effective.on_overflow == "deny":
+                    overflow_decision = Decision(
+                        effect=Effect.DENY,
+                        rule_id=None,
+                        reason=(
+                            f"Tool '{call.tool}' output exceeded output_redaction scan limits "
+                            "and was blocked fail-closed."
+                        ),
+                    )
+                    if self._session_store is not None:
+                        async with self._get_session_lock(call.ctx.session_id):
+                            await self.breakers.record_policy_outcome(
+                                call.ctx.session_id, allowed=False
+                            )
+                    else:
+                        await self.breakers.record_policy_outcome(
+                            call.ctx.session_id, allowed=False
+                        )
+                    await self._emit_audit(
+                        call,
+                        overflow_decision,
+                        args_hash,
+                        start_ns,
+                        executed=True,
+                        session_taints=session_taints,
+                        taints_added=final_taints_added,
+                        output_redacted=True,
+                        redacted_detectors=redacted_detectors,
+                    )
+                    return self._handle_block(overflow_decision, PolicyDeniedError)
+
+                result = redacted_val
+                output_redacted = redaction_info.redacted
+
+                if (
+                    output_redacted
+                    and effective.taints_to_add
+                    and self._session_store is not None
+                ):
+                    session_lock = self._get_session_lock(call.ctx.session_id)
+                    async with session_lock:
+                        pre_snap = await self._session_store.get_session_snapshot(
+                            call.ctx.session_id
+                        )
+                        await self._session_store.add_session_taints(
+                            call.ctx.session_id, effective.taints_to_add
+                        )
+                    newly_added = effective.taints_to_add - pre_snap.taints
+                    if newly_added:
+                        final_taints_added = sorted(set(final_taints_added) | newly_added)
+
         await self._emit_audit(
             call,
             decision,
@@ -242,7 +338,9 @@ class PolicyGuard:
             start_ns,
             executed=True,
             session_taints=session_taints,
-            taints_added=taints_added,
+            taints_added=final_taints_added,
+            output_redacted=output_redacted,
+            redacted_detectors=redacted_detectors,
         )
         return result
 
@@ -254,6 +352,7 @@ class PolicyGuard:
         handler: Callable[[dict[str, Any]], Any],
         cost_usd: float,
         session_store: SessionStateStore,
+        output_object_redactor: ObjectRedactor | None = None,
     ) -> Any:
         session_id = call.ctx.session_id
         session_lock = self._get_session_lock(session_id)
@@ -372,6 +471,7 @@ class PolicyGuard:
             handler,
             session_taints=session_taints,
             taints_added=taints_added,
+            output_object_redactor=output_object_redactor,
         )
 
     async def execute(
@@ -382,6 +482,7 @@ class PolicyGuard:
         handler: Callable[[dict[str, Any]], Any],
         *,
         cost_usd: float = 0.0,
+        output_object_redactor: ObjectRedactor | None = None,
     ) -> Any:
         start_ns = time.perf_counter_ns()
         call = ToolCall(tool=tool, args=args, ctx=ctx)
@@ -389,7 +490,13 @@ class PolicyGuard:
 
         if self._session_store is not None:
             return await self._execute_with_session(
-                call, args_hash, start_ns, handler, cost_usd, self._session_store
+                call,
+                args_hash,
+                start_ns,
+                handler,
+                cost_usd,
+                self._session_store,
+                output_object_redactor=output_object_redactor,
             )
 
         breaker_decision = await self.breakers.check_pre_call(call, args_hash, cost_usd=cost_usd)
@@ -423,7 +530,14 @@ class PolicyGuard:
             )
 
         await self.breakers.record_policy_outcome(ctx.session_id, allowed=True)
-        return await self._invoke_handler(call, decision, args_hash, start_ns, handler)
+        return await self._invoke_handler(
+            call,
+            decision,
+            args_hash,
+            start_ns,
+            handler,
+            output_object_redactor=output_object_redactor,
+        )
 
     def protect(
         self, tool: str, *, cost_usd: float = 0.0
